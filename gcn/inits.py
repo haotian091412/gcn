@@ -1,27 +1,44 @@
-import tensorflow as tf
-import numpy as np
+import torch
+import math
 
 
-def uniform(shape, scale=0.05, name=None):
-    """Uniform init."""
-    initial = tf.random_uniform(shape, minval=-scale, maxval=scale, dtype=tf.float32)
-    return tf.Variable(initial, name=name)
+def uniform(tensor, scale=0.05):
+    """Uniform initialization.
+    
+    Args:
+        tensor: Tensor to initialize
+        scale: Range of uniform distribution (-scale, scale)
+    """
+    if tensor is not None:
+        tensor.data.uniform_(-scale, scale)
 
 
-def glorot(shape, name=None):
-    """Glorot & Bengio (AISTATS 2010) init."""
-    init_range = np.sqrt(6.0/(shape[0]+shape[1]))
-    initial = tf.random_uniform(shape, minval=-init_range, maxval=init_range, dtype=tf.float32)
-    return tf.Variable(initial, name=name)
+def glorot(tensor):
+    """Glorot & Bengio (AISTATS 2010) initialization.
+    
+    Args:
+        tensor: Tensor to initialize
+    """
+    if tensor is not None:
+        stdv = math.sqrt(6.0 / (tensor.size(-2) + tensor.size(-1)))
+        tensor.data.uniform_(-stdv, stdv)
 
 
-def zeros(shape, name=None):
-    """All zeros."""
-    initial = tf.zeros(shape, dtype=tf.float32)
-    return tf.Variable(initial, name=name)
+def zeros(tensor):
+    """All zeros initialization.
+    
+    Args:
+        tensor: Tensor to initialize
+    """
+    if tensor is not None:
+        tensor.data.fill_(0)
 
 
-def ones(shape, name=None):
-    """All ones."""
-    initial = tf.ones(shape, dtype=tf.float32)
-    return tf.Variable(initial, name=name)
+def ones(tensor):
+    """All ones initialization.
+    
+    Args:
+        tensor: Tensor to initialize
+    """
+    if tensor is not None:
+        tensor.data.fill_(1)

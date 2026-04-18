@@ -1,20 +1,38 @@
-import tensorflow as tf
+import torch
+import torch.nn.functional as F
 
 
 def masked_softmax_cross_entropy(preds, labels, mask):
-    """Softmax cross-entropy loss with masking."""
-    loss = tf.nn.softmax_cross_entropy_with_logits(logits=preds, labels=labels)
-    mask = tf.cast(mask, dtype=tf.float32)
-    mask /= tf.reduce_mean(mask)
-    loss *= mask
-    return tf.reduce_mean(loss)
+    """Softmax cross-entropy loss with masking.
+    
+    Args:
+        preds: Predictions (logits) from model, shape [N, C]
+        labels: One-hot encoded labels, shape [N, C]
+        mask: Boolean mask indicating which samples to use, shape [N]
+    
+    Returns:
+        Mean loss over masked samples
+    """
+    loss = F.cross_entropy(preds, labels.argmax(dim=1), reduction='none')
+    mask = mask.float()
+    mask = mask / mask.mean()
+    loss = loss * mask
+    return loss.mean()
 
 
 def masked_accuracy(preds, labels, mask):
-    """Accuracy with masking."""
-    correct_prediction = tf.equal(tf.argmax(preds, 1), tf.argmax(labels, 1))
-    accuracy_all = tf.cast(correct_prediction, tf.float32)
-    mask = tf.cast(mask, dtype=tf.float32)
-    mask /= tf.reduce_mean(mask)
-    accuracy_all *= mask
-    return tf.reduce_mean(accuracy_all)
+    """Accuracy with masking.
+    
+    Args:
+        preds: Predictions (logits) from model, shape [N, C]
+        labels: One-hot encoded labels, shape [N, C]
+        mask: Boolean mask indicating which samples to use, shape [N]
+    
+    Returns:
+        Mean accuracy over masked samples
+    """
+    correct_prediction = (preds.argmax(dim=1) == labels.argmax(dim=1)).float()
+    mask = mask.float()
+    mask = mask / mask.mean()
+    correct_prediction = correct_prediction * mask
+    return correct_prediction.mean()

@@ -1,177 +1,225 @@
-from gcn.layers import *
-from gcn.metrics import *
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
-flags = tf.app.flags
-FLAGS = flags.FLAGS
-
-
-class Model(object):
-    def __init__(self, **kwargs):
-        allowed_kwargs = {'name', 'logging'}
-        for kwarg in kwargs.keys():
-            assert kwarg in allowed_kwargs, 'Invalid keyword argument: ' + kwarg
-        name = kwargs.get('name')
-        if not name:
-            name = self.__class__.__name__.lower()
-        self.name = name
-
-        logging = kwargs.get('logging', False)
-        self.logging = logging
-
-        self.vars = {}
-        self.placeholders = {}
-
-        self.layers = []
-        self.activations = []
-
-        self.inputs = None
-        self.outputs = None
-
-        self.loss = 0
-        self.accuracy = 0
-        self.optimizer = None
-        self.opt_op = None
-
-    def _build(self):
-        raise NotImplementedError
-
-    def build(self):
-        """ Wrapper for _build() """
-        with tf.variable_scope(self.name):
-            self._build()
-
-        # Build sequential layer model
-        self.activations.append(self.inputs)
-        for layer in self.layers:
-            hidden = layer(self.activations[-1])
-            self.activations.append(hidden)
-        self.outputs = self.activations[-1]
-
-        # Store model variables for easy access
-        variables = tf.get_collection(tf.GraphKeys.GLOBAL_VARIABLES, scope=self.name)
-        self.vars = {var.name: var for var in variables}
-
-        # Build metrics
-        self._loss()
-        self._accuracy()
-
-        self.opt_op = self.optimizer.minimize(self.loss)
-
-    def predict(self):
-        pass
-
-    def _loss(self):
-        raise NotImplementedError
-
-    def _accuracy(self):
-        raise NotImplementedError
-
-    def save(self, sess=None):
-        if not sess:
-            raise AttributeError("TensorFlow session not provided.")
-        saver = tf.train.Saver(self.vars)
-        save_path = saver.save(sess, "tmp/%s.ckpt" % self.name)
-        print("Model saved in file: %s" % save_path)
-
-    def load(self, sess=None):
-        if not sess:
-            raise AttributeError("TensorFlow session not provided.")
-        saver = tf.train.Saver(self.vars)
-        save_path = "tmp/%s.ckpt" % self.name
-        saver.restore(sess, save_path)
-        print("Model restored from file: %s" % save_path)
+from gcn.layers import Dense, GraphConvolution
+from gcn.metrics import masked_softmax_cross_entropy, masked_accuracy
 
 
-class MLP(Model):
-    def __init__(self, placeholders, input_dim, **kwargs):
-        super(MLP, self).__init__(**kwargs)
-
-        self.inputs = placeholders['features']
-        self.input_dim = input_dim
-        # self.input_dim = self.inputs.get_shape().as_list()[1]  # To be supported in future Tensorflow versions
-        self.output_dim = placeholders['labels'].get_shape().as_list()[1]
-        self.placeholders = placeholders
-
-        self.optimizer = tf.train.AdamOptimizer(learning_rate=FLAGS.learning_rate)
-
-        self.build()
-
-    def _loss(self):
-        # Weight decay loss
-        for var in self.layers[0].vars.values():
-            self.loss += FLAGS.weight_decay * tf.nn.l2_loss(var)
-
-        # Cross entropy error
-        self.loss += masked_softmax_cross_entropy(self.outputs, self.placeholders['labels'],
-                                                  self.placeholders['labels_mask'])
-
-    def _accuracy(self):
-        self.accuracy = masked_accuracy(self.outputs, self.placeholders['labels'],
-                                        self.placeholders['labels_mask'])
-
-    def _build(self):
-        self.layers.append(Dense(input_dim=self.input_dim,
-                                 output_dim=FLAGS.hidden1,
-                                 placeholders=self.placeholders,
-                                 act=tf.nn.relu,
-                                 dropout=True,
-                                 sparse_inputs=True,
-                                 logging=self.logging))
-
-        self.layers.append(Dense(input_dim=FLAGS.hidden1,
-                                 output_dim=self.output_dim,
-                                 placeholders=self.placeholders,
-                                 act=lambda x: x,
-                                 dropout=True,
-                                 logging=self.logging))
-
-    def predict(self):
-        return tf.nn.softmax(self.outputs)
-
-
-class GCN(Model):
-    def __init__(self, placeholders, input_dim, **kwargs):
+class GCN(nn.Module):
+    """Graph Convolutional Network.
+    
+    Args:
+        input_dim: Input feature dimension
+        output_dim: Output dimension (number of classes)
+        hidden_dim: Hidden layer dimension (default: 16)
+        dropout: Dropout rate (default: 0.5)
+        weight_decay: L2 regularization weight (default: 5e-4)
+        num_supports: Number of support matrices (default: 1)
+        sparse_inputs: Whether inputs are sparse tensors (default: True)
+    """
+    def __init__(self, input_dim, output_dim, hidden_dim=16, dropout=0.5, 
+                 weight_decay=5e-4, num_supports=1, sparse_inputs=True, **kwargs):
         super(GCN, self).__init__(**kwargs)
-
-        self.inputs = placeholders['features']
+        
         self.input_dim = input_dim
-        # self.input_dim = self.inputs.get_shape().as_list()[1]  # To be supported in future Tensorflow versions
-        self.output_dim = placeholders['labels'].get_shape().as_list()[1]
-        self.placeholders = placeholders
+        self.output_dim = output_dim
+        self.hidden_dim = hidden_dim
+        self.dropout = dropout
+        self.weight_decay = weight_decay
+        self.num_supports = num_supports
+        self.sparse_inputs = sparse_inputs
+        
+        self.layers = nn.ModuleList()
+        self.layers.append(
+            GraphConvolution(
+                input_dim=input_dim,
+                output_dim=hidden_dim,
+                num_supports=num_supports,
+                dropout=dropout,
+                act=F.relu,
+                sparse_inputs=sparse_inputs
+            )
+        )
+        self.layers.append(
+            GraphConvolution(
+                input_dim=hidden_dim,
+                output_dim=output_dim,
+                num_supports=num_supports,
+                dropout=dropout,
+                act=lambda x: x,
+                sparse_inputs=False
+            )
+        )
+    
+    def forward(self, x, supports, training=True):
+        """Forward pass.
+        
+        Args:
+            x: Input features tensor
+            supports: List of support matrices (sparse tensors)
+            training: Whether in training mode
+        
+        Returns:
+            Output logits
+        """
+        for i, layer in enumerate(self.layers):
+            if i == 0:
+                x = layer(x, supports, training=training)
+            else:
+                x = layer(x, supports, training=training)
+        return x
+    
+    def predict(self, x, supports):
+        """Make predictions.
+        
+        Args:
+            x: Input features tensor
+            supports: List of support matrices
+        
+        Returns:
+            Softmax probabilities
+        """
+        self.eval()
+        with torch.no_grad():
+            logits = self.forward(x, supports, training=False)
+            probs = F.softmax(logits, dim=1)
+        return probs
+    
+    def get_loss(self, logits, labels, mask):
+        """Calculate loss with L2 regularization.
+        
+        Args:
+            logits: Model outputs (logits)
+            labels: One-hot encoded labels
+            mask: Boolean mask for training samples
+        
+        Returns:
+            Total loss (cross entropy + L2 regularization)
+        """
+        loss = masked_softmax_cross_entropy(logits, labels, mask)
+        
+        if self.weight_decay > 0:
+            for name, param in self.named_parameters():
+                if 'weights' in name and 'layers.0' in name:
+                    loss = loss + self.weight_decay * torch.sum(param ** 2)
+        
+        return loss
+    
+    def get_accuracy(self, logits, labels, mask):
+        """Calculate accuracy.
+        
+        Args:
+            logits: Model outputs (logits)
+            labels: One-hot encoded labels
+            mask: Boolean mask for samples
+        
+        Returns:
+            Accuracy
+        """
+        return masked_accuracy(logits, labels, mask)
 
-        self.optimizer = tf.train.AdamOptimizer(learning_rate=FLAGS.learning_rate)
 
-        self.build()
-
-    def _loss(self):
-        # Weight decay loss
-        for var in self.layers[0].vars.values():
-            self.loss += FLAGS.weight_decay * tf.nn.l2_loss(var)
-
-        # Cross entropy error
-        self.loss += masked_softmax_cross_entropy(self.outputs, self.placeholders['labels'],
-                                                  self.placeholders['labels_mask'])
-
-    def _accuracy(self):
-        self.accuracy = masked_accuracy(self.outputs, self.placeholders['labels'],
-                                        self.placeholders['labels_mask'])
-
-    def _build(self):
-
-        self.layers.append(GraphConvolution(input_dim=self.input_dim,
-                                            output_dim=FLAGS.hidden1,
-                                            placeholders=self.placeholders,
-                                            act=tf.nn.relu,
-                                            dropout=True,
-                                            sparse_inputs=True,
-                                            logging=self.logging))
-
-        self.layers.append(GraphConvolution(input_dim=FLAGS.hidden1,
-                                            output_dim=self.output_dim,
-                                            placeholders=self.placeholders,
-                                            act=lambda x: x,
-                                            dropout=True,
-                                            logging=self.logging))
-
-    def predict(self):
-        return tf.nn.softmax(self.outputs)
+class MLP(nn.Module):
+    """Multi-Layer Perceptron.
+    
+    Args:
+        input_dim: Input feature dimension
+        output_dim: Output dimension (number of classes)
+        hidden_dim: Hidden layer dimension (default: 16)
+        dropout: Dropout rate (default: 0.5)
+        weight_decay: L2 regularization weight (default: 5e-4)
+        sparse_inputs: Whether inputs are sparse tensors (default: True)
+    """
+    def __init__(self, input_dim, output_dim, hidden_dim=16, dropout=0.5, 
+                 weight_decay=5e-4, sparse_inputs=True, **kwargs):
+        super(MLP, self).__init__(**kwargs)
+        
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        self.hidden_dim = hidden_dim
+        self.dropout = dropout
+        self.weight_decay = weight_decay
+        self.sparse_inputs = sparse_inputs
+        
+        self.layers = nn.ModuleList()
+        self.layers.append(
+            Dense(
+                input_dim=input_dim,
+                output_dim=hidden_dim,
+                dropout=dropout,
+                act=F.relu,
+                sparse_inputs=sparse_inputs
+            )
+        )
+        self.layers.append(
+            Dense(
+                input_dim=hidden_dim,
+                output_dim=output_dim,
+                dropout=dropout,
+                act=lambda x: x,
+                sparse_inputs=False
+            )
+        )
+    
+    def forward(self, x, training=True):
+        """Forward pass.
+        
+        Args:
+            x: Input features tensor
+            training: Whether in training mode
+        
+        Returns:
+            Output logits
+        """
+        for layer in self.layers:
+            x = layer(x, training=training)
+        return x
+    
+    def predict(self, x):
+        """Make predictions.
+        
+        Args:
+            x: Input features tensor
+        
+        Returns:
+            Softmax probabilities
+        """
+        self.eval()
+        with torch.no_grad():
+            logits = self.forward(x, training=False)
+            probs = F.softmax(logits, dim=1)
+        return probs
+    
+    def get_loss(self, logits, labels, mask):
+        """Calculate loss with L2 regularization.
+        
+        Args:
+            logits: Model outputs (logits)
+            labels: One-hot encoded labels
+            mask: Boolean mask for training samples
+        
+        Returns:
+            Total loss (cross entropy + L2 regularization)
+        """
+        loss = masked_softmax_cross_entropy(logits, labels, mask)
+        
+        if self.weight_decay > 0:
+            for name, param in self.named_parameters():
+                if 'weight' in name and 'layers.0' in name:
+                    loss = loss + self.weight_decay * torch.sum(param ** 2)
+        
+        return loss
+    
+    def get_accuracy(self, logits, labels, mask):
+        """Calculate accuracy.
+        
+        Args:
+            logits: Model outputs (logits)
+            labels: One-hot encoded labels
+            mask: Boolean mask for samples
+        
+        Returns:
+            Accuracy
+        """
+        return masked_accuracy(logits, labels, mask)

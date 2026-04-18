@@ -1,188 +1,180 @@
-from gcn.inits import *
-import tensorflow as tf
-
-flags = tf.app.flags
-FLAGS = flags.FLAGS
-
-# global unique layer ID dictionary for layer name assignment
-_LAYER_UIDS = {}
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
 
 
-def get_layer_uid(layer_name=''):
-    """Helper function, assigns unique layer IDs."""
-    if layer_name not in _LAYER_UIDS:
-        _LAYER_UIDS[layer_name] = 1
-        return 1
-    else:
-        _LAYER_UIDS[layer_name] += 1
-        return _LAYER_UIDS[layer_name]
+def glorot_init(tensor):
+    """Glorot & Bengio (AISTATS 2010) initialization."""
+    if tensor is not None:
+        stdv = math.sqrt(6.0 / (tensor.size(-2) + tensor.size(-1)))
+        tensor.data.uniform_(-stdv, stdv)
 
 
-def sparse_dropout(x, keep_prob, noise_shape):
-    """Dropout for sparse tensors."""
-    random_tensor = keep_prob
-    random_tensor += tf.random_uniform(noise_shape)
-    dropout_mask = tf.cast(tf.floor(random_tensor), dtype=tf.bool)
-    pre_out = tf.sparse_retain(x, dropout_mask)
-    return pre_out * (1./keep_prob)
+def zeros_init(tensor):
+    """All zeros initialization."""
+    if tensor is not None:
+        tensor.data.fill_(0)
 
 
-def dot(x, y, sparse=False):
-    """Wrapper for tf.matmul (sparse vs dense)."""
-    if sparse:
-        res = tf.sparse_tensor_dense_matmul(x, y)
-    else:
-        res = tf.matmul(x, y)
-    return res
-
-
-class Layer(object):
-    """Base layer class. Defines basic API for all layer objects.
-    Implementation inspired by keras (http://keras.io).
-
-    # Properties
-        name: String, defines the variable scope of the layer.
-        logging: Boolean, switches Tensorflow histogram logging on/off
-
-    # Methods
-        _call(inputs): Defines computation graph of layer
-            (i.e. takes input, returns output)
-        __call__(inputs): Wrapper for _call()
-        _log_vars(): Log all variables
+class Dense(nn.Module):
+    """Dense layer.
+    
+    Args:
+        input_dim: Input feature dimension
+        output_dim: Output feature dimension
+        dropout: Dropout rate (default: 0.)
+        act: Activation function (default: F.relu)
+        bias: Whether to use bias (default: False)
+        sparse_inputs: Whether inputs are sparse tensors (default: False)
     """
-
-    def __init__(self, **kwargs):
-        allowed_kwargs = {'name', 'logging'}
-        for kwarg in kwargs.keys():
-            assert kwarg in allowed_kwargs, 'Invalid keyword argument: ' + kwarg
-        name = kwargs.get('name')
-        if not name:
-            layer = self.__class__.__name__.lower()
-            name = layer + '_' + str(get_layer_uid(layer))
-        self.name = name
-        self.vars = {}
-        logging = kwargs.get('logging', False)
-        self.logging = logging
-        self.sparse_inputs = False
-
-    def _call(self, inputs):
-        return inputs
-
-    def __call__(self, inputs):
-        with tf.name_scope(self.name):
-            if self.logging and not self.sparse_inputs:
-                tf.summary.histogram(self.name + '/inputs', inputs)
-            outputs = self._call(inputs)
-            if self.logging:
-                tf.summary.histogram(self.name + '/outputs', outputs)
-            return outputs
-
-    def _log_vars(self):
-        for var in self.vars:
-            tf.summary.histogram(self.name + '/vars/' + var, self.vars[var])
-
-
-class Dense(Layer):
-    """Dense layer."""
-    def __init__(self, input_dim, output_dim, placeholders, dropout=0., sparse_inputs=False,
-                 act=tf.nn.relu, bias=False, featureless=False, **kwargs):
+    def __init__(self, input_dim, output_dim, dropout=0., act=F.relu, bias=False, 
+                 sparse_inputs=False, **kwargs):
         super(Dense, self).__init__(**kwargs)
-
-        if dropout:
-            self.dropout = placeholders['dropout']
-        else:
-            self.dropout = 0.
-
+        
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        self.dropout = dropout
         self.act = act
         self.sparse_inputs = sparse_inputs
-        self.featureless = featureless
-        self.bias = bias
-
-        # helper variable for sparse dropout
-        self.num_features_nonzero = placeholders['num_features_nonzero']
-
-        with tf.variable_scope(self.name + '_vars'):
-            self.vars['weights'] = glorot([input_dim, output_dim],
-                                          name='weights')
-            if self.bias:
-                self.vars['bias'] = zeros([output_dim], name='bias')
-
-        if self.logging:
-            self._log_vars()
-
-    def _call(self, inputs):
-        x = inputs
-
-        # dropout
-        if self.sparse_inputs:
-            x = sparse_dropout(x, 1-self.dropout, self.num_features_nonzero)
+        
+        self.weight = nn.Parameter(torch.FloatTensor(input_dim, output_dim))
+        if bias:
+            self.bias = nn.Parameter(torch.FloatTensor(output_dim))
         else:
-            x = tf.nn.dropout(x, 1-self.dropout)
-
-        # transform
-        output = dot(x, self.vars['weights'], sparse=self.sparse_inputs)
-
-        # bias
-        if self.bias:
-            output += self.vars['bias']
-
-        return self.act(output)
-
-
-class GraphConvolution(Layer):
-    """Graph convolution layer."""
-    def __init__(self, input_dim, output_dim, placeholders, dropout=0.,
-                 sparse_inputs=False, act=tf.nn.relu, bias=False,
-                 featureless=False, **kwargs):
-        super(GraphConvolution, self).__init__(**kwargs)
-
-        if dropout:
-            self.dropout = placeholders['dropout']
-        else:
-            self.dropout = 0.
-
-        self.act = act
-        self.support = placeholders['support']
-        self.sparse_inputs = sparse_inputs
-        self.featureless = featureless
-        self.bias = bias
-
-        # helper variable for sparse dropout
-        self.num_features_nonzero = placeholders['num_features_nonzero']
-
-        with tf.variable_scope(self.name + '_vars'):
-            for i in range(len(self.support)):
-                self.vars['weights_' + str(i)] = glorot([input_dim, output_dim],
-                                                        name='weights_' + str(i))
-            if self.bias:
-                self.vars['bias'] = zeros([output_dim], name='bias')
-
-        if self.logging:
-            self._log_vars()
-
-    def _call(self, inputs):
-        x = inputs
-
-        # dropout
-        if self.sparse_inputs:
-            x = sparse_dropout(x, 1-self.dropout, self.num_features_nonzero)
-        else:
-            x = tf.nn.dropout(x, 1-self.dropout)
-
-        # convolve
-        supports = list()
-        for i in range(len(self.support)):
-            if not self.featureless:
-                pre_sup = dot(x, self.vars['weights_' + str(i)],
-                              sparse=self.sparse_inputs)
+            self.register_parameter('bias', None)
+        
+        self.reset_parameters()
+    
+    def reset_parameters(self):
+        glorot_init(self.weight)
+        zeros_init(self.bias)
+    
+    def forward(self, x, training=True):
+        """Forward pass.
+        
+        Args:
+            x: Input tensor (sparse or dense)
+            training: Whether in training mode (for dropout)
+        
+        Returns:
+            Output tensor after dense layer
+        """
+        if training and self.dropout > 0.:
+            if self.sparse_inputs:
+                x = sparse_dropout(x, 1 - self.dropout)
             else:
-                pre_sup = self.vars['weights_' + str(i)]
-            support = dot(self.support[i], pre_sup, sparse=True)
-            supports.append(support)
-        output = tf.add_n(supports)
+                x = F.dropout(x, self.dropout, training=training)
+        
+        if self.sparse_inputs:
+            x = torch.sparse.mm(x, self.weight)
+        else:
+            x = torch.mm(x, self.weight)
+        
+        if self.bias is not None:
+            x = x + self.bias
+        
+        return self.act(x)
 
-        # bias
-        if self.bias:
-            output += self.vars['bias']
 
+class GraphConvolution(nn.Module):
+    """Graph convolution layer.
+    
+    Args:
+        input_dim: Input feature dimension
+        output_dim: Output feature dimension
+        num_supports: Number of support matrices (default: 1)
+        dropout: Dropout rate (default: 0.)
+        act: Activation function (default: F.relu)
+        bias: Whether to use bias (default: False)
+        sparse_inputs: Whether inputs are sparse tensors (default: False)
+        featureless: Whether inputs are featureless (default: False)
+    """
+    def __init__(self, input_dim, output_dim, num_supports=1, dropout=0., act=F.relu, 
+                 bias=False, sparse_inputs=False, featureless=False, **kwargs):
+        super(GraphConvolution, self).__init__(**kwargs)
+        
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        self.num_supports = num_supports
+        self.dropout = dropout
+        self.act = act
+        self.sparse_inputs = sparse_inputs
+        self.featureless = featureless
+        
+        self.weights = nn.ParameterList([
+            nn.Parameter(torch.FloatTensor(input_dim, output_dim))
+            for _ in range(num_supports)
+        ])
+        
+        if bias:
+            self.bias = nn.Parameter(torch.FloatTensor(output_dim))
+        else:
+            self.register_parameter('bias', None)
+        
+        self.reset_parameters()
+    
+    def reset_parameters(self):
+        for weight in self.weights:
+            glorot_init(weight)
+        zeros_init(self.bias)
+    
+    def forward(self, x, supports, training=True):
+        """Forward pass.
+        
+        Args:
+            x: Input features tensor (sparse or dense)
+            supports: List of support matrices (sparse tensors)
+            training: Whether in training mode (for dropout)
+        
+        Returns:
+            Output tensor after graph convolution
+        """
+        if training and self.dropout > 0.:
+            if self.sparse_inputs:
+                x = sparse_dropout(x, 1 - self.dropout)
+            else:
+                x = F.dropout(x, self.dropout, training=training)
+        
+        supports_out = []
+        for i in range(self.num_supports):
+            if not self.featureless:
+                if self.sparse_inputs:
+                    pre_sup = torch.sparse.mm(x, self.weights[i])
+                else:
+                    pre_sup = torch.mm(x, self.weights[i])
+            else:
+                pre_sup = self.weights[i]
+            
+            support = torch.sparse.mm(supports[i], pre_sup)
+            supports_out.append(support)
+        
+        output = sum(supports_out)
+        
+        if self.bias is not None:
+            output = output + self.bias
+        
         return self.act(output)
+
+
+def sparse_dropout(x, keep_prob):
+    """Dropout for sparse tensors.
+    
+    Args:
+        x: Sparse tensor
+        keep_prob: Probability to keep (1 - dropout_rate)
+    
+    Returns:
+        Sparse tensor after dropout
+    """
+    if keep_prob >= 1.0:
+        return x
+    
+    noise_shape = x._nnz()
+    random_tensor = keep_prob + torch.rand(noise_shape, device=x.device)
+    dropout_mask = torch.floor(random_tensor).type(torch.bool)
+    
+    indices = x._indices()[:, dropout_mask]
+    values = x._values()[dropout_mask] / keep_prob
+    
+    return torch.sparse_coo_tensor(indices, values, x.shape, dtype=x.dtype, device=x.device)
